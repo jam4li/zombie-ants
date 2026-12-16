@@ -1,40 +1,33 @@
-function pop = polynomial_mutation(pop, pm, eta_m, lb, ub)
-%POLYNOMIAL_MUTATION  Polynomial mutation (Deb).
+function pop = polynomial_mutation(pop, pm, etaM, lb, ub)
+%POLYNOMIAL_MUTATION  Bounded polynomial mutation (Deb), vectorised.
 %
-%   pm    : per-gene mutation probability (often 1/D)
-%   eta_m : distribution index (typically 20)
+%   pm    : per-gene mutation probability (typically 1/D)
+%   etaM  : distribution index (typically 20)
+%   lb,ub : 1 x D bounds
+%
+%   This is the classical GA mutation. It is used only by the plain-GA
+%   baseline (opts.useZombie = false); in the Zombie-Ant GA the
+%   zombie-fungus operator takes the place of the mutation operator.
 
-    [N, D] = size(pop);
-
-    for i = 1:N
-        for j = 1:D
-            if rand > pm
-                continue;
-            end
-
-            y = pop(i, j);
-            delta = ub(j) - lb(j);
-            if delta < 1e-14
-                continue;
-            end
-
-            delta1 = (y - lb(j)) / delta;
-            delta2 = (ub(j) - y) / delta;
-            rnd = rand;
-            mutPow = 1.0 / (eta_m + 1.0);
-
-            if rnd <= 0.5
-                xy = 1.0 - delta1;
-                val = 2.0 * rnd + (1.0 - 2.0 * rnd) * (xy^(eta_m + 1.0));
-                deltaq = val^mutPow - 1.0;
-            else
-                xy = 1.0 - delta2;
-                val = 2.0 * (1.0 - rnd) + 2.0 * (rnd - 0.5) * (xy^(eta_m + 1.0));
-                deltaq = 1.0 - val^mutPow;
-            end
-
-            y = y + deltaq * delta;
-            pop(i, j) = min(max(y, lb(j)), ub(j));
-        end
+    [n, D] = size(pop);
+    span = ub - lb;
+    mutate = (rand(n, D) < pm) & (span > 0);
+    if ~any(mutate(:))
+        return;
     end
+    span(span <= 0) = 1;
+
+    u = rand(n, D);
+    toLower = (pop - lb) ./ span;
+    toUpper = (ub - pop) ./ span;
+    power = 1 / (etaM + 1);
+
+    delta = 1 - (2 * (1 - u) + 2 * (u - 0.5) .* (1 - toUpper) .^ (etaM + 1)) .^ power;
+    down = u <= 0.5;
+    deltaDown = (2 * u + (1 - 2 * u) .* (1 - toLower) .^ (etaM + 1)) .^ power - 1;
+    delta(down) = deltaDown(down);
+
+    mutated = pop + delta .* span;
+    pop(mutate) = mutated(mutate);
+    pop = min(max(pop, lb), ub);
 end
