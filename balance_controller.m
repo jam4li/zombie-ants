@@ -1,79 +1,89 @@
-function bal = balance_controller(pop, fitness, stagnation, gen, opts)
-%BALANCE_CONTROLLER  Adaptive Convergence ↔ Divergence tradeoff.
+function [bal, integral] = balance_controller(pop, progress, integral, opts)
+%BALANCE_CONTROLLER  Closed-loop Convergence <-> Divergence tradeoff.
 %
-% Primary design goal of this GA:
-%   keep the HIGHEST balance between
-%     - Convergence (exploitation / intensification)
-%     - Divergence  (exploration / diversification)
+%   [bal, integral] = BALANCE_CONTROLLER(pop, progress, integral, opts)
 %
-% Signals used:
-%   1) Normalized phenotypic diversity of the colony
-%   2) Fitness spread (how uneven the colony is)
-%   3) Stagnation (generations without global improvement)
+%   pop      : N x D colony (healthy and infected ants)
+%   progress : used budget in [0, 1]  (function evaluations / maxFE)
+%   integral : controller memory from the previous generation
+%              (start with opts.exploreMax)
+%   opts     : options struct of GA_ZOMBIE_ANTS
 %
-% Output bal:
-%   .diversity   in [0, 1]   (0 = collapsed, 1 = highly spread)
-%   .stagnation  integer
-%   .explore     in [0, 1]   divergence weight
-%   .exploit     in [0, 1]   convergence weight  (= 1 - explore)
-%   plus adapted operator knobs (infectRate, wanderScale, ...)
+% Primary design goal of the algorithm: the highest balance between
+%   Divergence  (exploration)  - keep the colony spread over many basins
+%   Convergence (exploitation) - refine the best basin to high accuracy
+%
+% How the balance is produced
+%   1) MEASURE   colony diversity = mean absolute deviation from the per-gene
+%                median, scaled so that a uniformly random colony gives 1 and
+%                a collapsed colony gives 0.
+%   2) PLAN      a target diversity that falls from 1 to 0 during the first
+%                opts.exploreFrac of the budget (divergence phase) and stays
+%                0 afterwards (convergence phase).
+%   3) CORRECT   Divergence phase: PI feedback on the error
+%                e = target - diversity:
+%                    integral = integral + Ki * e
+%                    explore  = integral + Kp * e
+%                Colony converging too early  -> explore goes up.
+%                Colony still too scattered   -> explore goes down.
+%                The integral term removes the steady error a purely
+%                proportional rule leaves, so the diversity follows the plan.
+%                Convergence phase: explore = exploreMin, so the remaining
+%                budget goes to refining the answer.
+%   4) ACT       explore (and exploit = 1 - explore) set the operator knobs.
+%
+%   explore and the integral are clamped to [exploreMin, exploreMax] (the
+%   clamp on the integral is the anti-windup). exploreMin > 0 means the
+%   search never becomes purely greedy: a few far moves remain to repair a
+%   gene left in a wrong basin. A non-empty opts.fixedExplore switches the
+%   feedback off and uses that constant weight (ablation).
+%
+% Output bal
+%   .diversity, .target, .explore, .exploit            all in [0, 1]
+%   .pCrowding      P(child competes with its most similar ant, not the worst)
+%   .farFraction    share of a zombie's life spent wandering far from the nest
+%   .immigrantRate  share of random genes in an ant replacing an eliminated one
 
     span = opts.ub - opts.lb;
-    span(span < eps) = 1;
 
-    % --- Diversity: mean per-gene std / half-range (clipped) ---
-    geneStd = std(pop, 0, 1);
-    divRaw = mean(geneStd ./ (0.5 * span));
-    diversity = min(1, max(0, divRaw));
+    % --- 1) Measure ---
+    geneSpread = mean(abs(pop - median(pop, 1)), 1);
+    diversity = min(1, mean(geneSpread ./ (span / 4)));
 
-    % --- Fitness spread (relative IQR) ---
-    fq = quantile(fitness, [0.25, 0.75]);
-    fitSpread = (fq(2) - fq(1)) / (abs(median(fitness)) + eps);
-    fitSpread = min(1, fitSpread);
+    % --- 2) Plan ---
+    target = max(0, 1 - progress / opts.exploreFrac) ^ opts.diversityPower;
 
-    stagNorm = min(1, stagnation / max(1, opts.stagnationHorizon));
-
-    % Mild early-run bias toward divergence (Schwefel is highly multimodal)
-    progress = gen / max(1, opts.maxGen);
-    earlyBoost = max(0, 1 - progress / opts.exploreWarmupFrac);
-
-    % --- Core tradeoff ---
-    % Low diversity OR high stagnation → need DIVERGENCE
-    % High diversity AND improving → allow CONVERGENCE
-    needExplore = opts.wDiversity * (1 - diversity) ...
-                + opts.wStagnation * stagNorm ...
-                + opts.wEarly * earlyBoost ...
-                + opts.wFitSpread * (1 - fitSpread);
-
-    explore = min(opts.exploreMax, max(opts.exploreMin, needExplore));
+    % --- 3) Correct ---
+    if ~isempty(opts.fixedExplore)
+        explore = opts.fixedExplore;     % controller off (ablation)
+    elseif target > 0
+        err = target - diversity;
+        integral = clamp(integral + opts.balanceKi * err, opts.exploreMin, opts.exploreMax);
+        explore = clamp(integral + opts.balanceKp * err, opts.exploreMin, opts.exploreMax);
+    else
+        integral = opts.exploreMin;      % plan is over: convergence phase
+        explore = opts.exploreMin;
+    end
     exploit = 1 - explore;
 
-    % --- Map tradeoff onto operator knobs ---
+    % --- 4) Act ---
     bal = struct();
     bal.diversity = diversity;
-    bal.stagnation = stagnation;
+    bal.target = target;
     bal.explore = explore;
     bal.exploit = exploit;
 
-    % Divergence knobs ↑ with explore
-    bal.infectRate = lerp(opts.infectRateMin, opts.infectRateMax, explore);
-    bal.wanderScale = lerp(opts.wanderScaleMin, opts.wanderScaleMax, explore);
-    bal.wanderNoise = lerp(opts.wanderNoiseMin, opts.wanderNoiseMax, explore);
-    bal.randomRestartProb = lerp(opts.restartMin, opts.restartMax, explore);
-    bal.immigrantNoise = lerp(opts.immigrantNoiseMin, opts.immigrantNoiseMax, explore);
-    bal.pm = lerp(opts.pmMin, opts.pmMax, explore);
+    % Replacement rule. Diversity reacts to the share of replace-the-worst
+    % duels on a logarithmic scale (1 % of them already collapses the
+    % colony), so that share is exploit ^ crowdingPower: the whole explore
+    % range then has a graded effect instead of only its top few percent.
+    bal.pCrowding = 1 - exploit ^ opts.crowdingPower;
 
-    % Convergence knobs ↑ with exploit (tighter local search / selection)
-    bal.sporeRadius = lerp(opts.sporeRadiusMax, opts.sporeRadiusMin, exploit);
-    bal.etaC = lerp(opts.etaCMin, opts.etaCMax, exploit);
-    bal.etaM = lerp(opts.etaMMin, opts.etaMMax, exploit);
-    bal.tournamentK = round(lerp(opts.tournamentKMin, opts.tournamentKMax, exploit));
-    bal.nSpores = max(1, round(lerp(opts.nSporesMin, opts.nSporesMax, exploit)));
-
-    bal.lockMin = opts.lockMin;
-    bal.lockMax = opts.lockMax;
+    % Zombie-fungus operator
+    bal.farFraction = explore;
+    bal.immigrantRate = opts.immigrantRateMax * explore;
 end
 
-function y = lerp(a, b, t)
-    y = a + (b - a) * t;
+function y = clamp(x, lo, hi)
+    y = min(hi, max(lo, x));
 end

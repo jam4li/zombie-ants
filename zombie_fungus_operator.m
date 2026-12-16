@@ -1,179 +1,153 @@
-function [pop, fitness, state] = zombie_fungus_operator(pop, fitness, state, opts, bal)
-%ZOMBIE_FUNGUS_OPERATOR  Ophiocordyceps operator with Convergence/Divergence balance.
+function [pop, fitness, state, nEvals] = zombie_fungus_operator(pop, fitness, state, bal, opts)
+%ZOMBIE_FUNGUS_OPERATOR  Ophiocordyceps unilateralis mutation + elimination.
 %
-% Biological mapping:
-%   1) Infection      – ants become zombie candidates
-%   2) Nest leaving   – DIVERGENCE: climate search / large moves
-%   3) Jaw lock       – after 4--10 generations, finalize episode
-%   4) Spore release  – CONVERGENCE: intensify around a good leaf site
-%                       OR DIVERGENCE: eliminate host and inject diversity
+%   [pop, fitness, state, nEvals] = ZOMBIE_FUNGUS_OPERATOR(pop, fitness, state, bal, opts)
+%   advances every infected ant by one day (one GA generation = one day) and
+%   returns the number of objective evaluations it used.
 %
-% bal.explore / bal.exploit (from balance_controller) steer the tradeoff:
-%   high explore → more infection, larger wander, more random restarts
-%   high exploit → tighter spores, stronger local intensification
+% Biology -> operator
+%   1) INFECTION      Spores infect foraging ants. A fixed share of the colony
+%                     (opts.infectRate) is always infected; the hosts are
+%                     healthy ants drawn at random.
+%   2) NEST LEAVING   DIVERGENCE. For the first part of its 4-10 day life the
+%                     zombie walks to a random place along one coordinate.
+%   3) MICRO-CLIMATE  CONVERGENCE. For the rest of its life it takes small
+%      SEARCH         steps around where it is. The fungus only lets the ant
+%                     settle where conditions are better, so every move is
+%                     kept only if it improves the objective.
+%   4) DEATH GRIP     On day lockDay (drawn from 4..10) the ant bites the leaf
+%                     vein and stays there.
+%   5) SPORE RELEASE  CONVERGENCE. The fungus releases spores close to the
+%                     cadaver; the best spore becomes the next host there.
+%   6) ELIMINATION    An ant that found no better place during its whole
+%                     episode is unsuitable: it is removed and replaced by a
+%                     newborn bred from two nest-mates (plus a few random
+%                     genes while exploring). The colony's best ant is never
+%                     eliminated.
+%
+% bal (from BALANCE_CONTROLLER) sets the tradeoff: bal.farFraction splits each
+% life into far wandering and local search, and bal.immigrantRate sets the
+% share of random genes in a newborn.
+%
+% state fields (one row per ant unless noted)
+%   .infected  logical      .day       days since infection
+%   .lockDay   day of the death grip   .farDays   days of far wandering
+%   .startFit  fitness when infected
+%   .sporeRadius (scalar)   local step size as a fraction of the range,
+%                           adapted by the 1/5 success rule
 
-    N = size(pop, 1);
-    D = size(pop, 2);
+    [N, D] = size(pop);
     lb = opts.lb;
-    ub = opts.ub;
-    span = ub - lb;
+    span = opts.ub - opts.lb;
+    nEvals = 0;
 
-    infectRate = bal.infectRate;
-    wanderScale = bal.wanderScale;
-    wanderNoise = bal.wanderNoise;
-    sporeRadius = bal.sporeRadius;
-    nSpores = bal.nSpores;
-    restartProb = bal.randomRestartProb;
-    immigrantNoise = bal.immigrantNoise;
-    explore = bal.explore;
-    exploit = bal.exploit;
-
-    % --- 1) Infection (prefer weak ants; add random hosts when exploring) ---
-    freeIdx = find(~state.infected);
-    nFree = numel(freeIdx);
-    targetInfected = max(0, round(infectRate * N));
-    nNew = min(nFree, targetInfected - sum(state.infected));
-
-    if nNew > 0
-        freeFit = fitness(freeIdx);
-        % Mixture: fitness-biased (exploit weak) + uniform (diverge / random host)
-        wFit = freeFit - min(freeFit) + eps;
-        wFit = wFit / sum(wFit);
-        wUni = ones(nFree, 1) / nFree;
-        w = exploit * wFit + explore * wUni;
-        w = w / sum(w);
-        pick = weighted_sample_without_replacement(freeIdx, w, nNew);
-
-        state.infected(pick) = true;
-        state.age(pick) = 0;
-        state.bestPos(pick, :) = pop(pick, :);
-        state.bestFit(pick) = fitness(pick);
+    % --- 1) Infection ---
+    healthy = find(~state.infected);
+    nNew = min(round(opts.infectRate * N) - sum(state.infected), numel(healthy));
+    hosts = healthy(randperm(numel(healthy), max(nNew, 0)));
+    for t = 1:numel(hosts)
+        i = hosts(t);
+        lifeSpan = randi([opts.lockMin, opts.lockMax]);
+        state.infected(i) = true;
+        state.day(i) = 0;
+        state.lockDay(i) = lifeSpan;
+        state.farDays(i) = min(lifeSpan, max(1, ceil(bal.farFraction * lifeSpan)));
+        state.startFit(i) = fitness(i);
     end
 
-    infectedIdx = find(state.infected);
-    if isempty(infectedIdx)
-        return;
+    % --- 2) + 3) One day of wandering for every zombie ---
+    zombies = find(state.infected);
+    nZ = numel(zombies);
+    if nZ > 0
+        gene = randi(D, nZ, 1);
+        at = sub2ind([nZ, D], (1:nZ).', gene);
+        geneLb = reshape(lb(gene), nZ, 1);
+        geneSpan = reshape(span(gene), nZ, 1);
+        isFar = state.day(zombies) < state.farDays(zombies);
+
+        candidate = pop(zombies, :);
+        farPlace = geneLb + rand(nZ, 1) .* geneSpan;
+        nearPlace = candidate(at) + state.sporeRadius * geneSpan .* randn(nZ, 1);
+        newValue = nearPlace;
+        newValue(isFar) = farPlace(isFar);
+        candidate(at) = reflect_into_bounds(newValue, geneLb, geneSpan);
+
+        candidateFit = opts.objective(candidate);
+        nEvals = nEvals + nZ;
+
+        better = candidateFit < fitness(zombies);
+        pop(zombies(better), :) = candidate(better, :);
+        fitness(zombies(better)) = candidateFit(better);
+        state.day(zombies) = state.day(zombies) + 1;
+        state.sporeRadius = adapt_radius(state.sporeRadius, ...
+            sum(better & ~isFar), sum(~isFar), opts);
     end
 
-    % --- 2) Climate search (DIVERGENCE) with mild memory pull (CONVERGENCE) ---
-    % explore↑ → random climate; exploit↑ → pull toward personal best site
-    memW = 0.25 + 0.50 * exploit;   % memory / intensification weight
-    cliW = 1 - memW;                % climate jump weight
+    % --- 4) Death grip ---
+    dying = find(state.infected & state.day >= state.lockDay);
+    for t = 1:numel(dying)
+        i = dying(t);
 
-    for k = 1:numel(infectedIdx)
-        i = infectedIdx(k);
+        % --- 5) Spore release around the cadaver ---
+        nSpores = opts.nSpores;
+        gene = randi(D, nSpores, 1);
+        at = sub2ind([nSpores, D], (1:nSpores).', gene);
+        geneLb = reshape(lb(gene), nSpores, 1);
+        geneSpan = reshape(span(gene), nSpores, 1);
 
-        climate = lb + rand(1, D) .* span;
-        direction = state.bestPos(i, :) - pop(i, :);
-        step = wanderScale * (memW * direction + cliW * (climate - pop(i, :)));
-        step = step + wanderNoise * span .* randn(1, D);
+        spores = repmat(pop(i, :), nSpores, 1);
+        landing = spores(at) + state.sporeRadius * geneSpan .* randn(nSpores, 1);
+        spores(at) = reflect_into_bounds(landing, geneLb, geneSpan);
 
-        candidate = min(max(pop(i, :) + step, lb), ub);
-        fCand = schwefel(candidate);
+        sporeFit = opts.objective(spores);
+        nEvals = nEvals + nSpores;
+        state.sporeRadius = adapt_radius(state.sporeRadius, ...
+            sum(sporeFit < fitness(i)), nSpores, opts);
 
-        % Accept always while exploring; greedy while exploiting
-        if (explore >= 0.5) || (fCand <= fitness(i)) || (rand < explore)
-            pop(i, :) = candidate;
-            fitness(i) = fCand;
-        end
-        state.age(i) = state.age(i) + 1;
-
-        if fitness(i) < state.bestFit(i)
-            state.bestFit(i) = fitness(i);
-            state.bestPos(i, :) = pop(i, :);
-        end
-    end
-
-    % --- 3) Jaw-lock / death ---
-    ready = find(state.infected & (state.age >= state.lockDay));
-    if isempty(ready)
-        return;
-    end
-
-    medianFit = median(fitness);
-    state.lastColonyBest = min(fitness);
-
-    for t = 1:numel(ready)
-        i = ready(t);
-        if ~state.infected(i)
-            continue;
+        [bestSporeFit, bestSpore] = min(sporeFit);
+        if bestSporeFit < fitness(i)
+            pop(i, :) = spores(bestSpore, :);
+            fitness(i) = bestSporeFit;
         end
 
-        site = state.bestPos(i, :);
-        siteFit = state.bestFit(i);
+        % --- 6) Elimination of an unsuitable ant ---
+        [~, colonyBest] = min(fitness);
+        suitable = (fitness(i) < state.startFit(i)) || (i == colonyBest);
+        if ~suitable
+            others = [1:i-1, i+1:N];
+            parents = tournament_select(fitness, 2, opts.tournamentK, others);
+            newborn = pop(parents(1), :);
+            fromSecond = rand(1, D) < 0.5;
+            newborn(fromSecond) = pop(parents(2), fromSecond);
 
-        % Success threshold softens with exploration (more spore events when diverse)
-        successCut = quantile(fitness, 0.5 + 0.25 * exploit);
+            isRandom = rand(1, D) < bal.immigrantRate;
+            randomGenes = lb + rand(1, D) .* span;
+            newborn(isRandom) = randomGenes(isRandom);
 
-        if siteFit <= successCut
-            % CONVERGENCE: spore burst near locked leaf (local intensification)
-            sporePop = zeros(nSpores, D);
-            for s = 1:nSpores
-                % Mix local spores with a few wider ones when explore is high
-                radius = sporeRadius * (1 + explore * rand);
-                spore = site + radius * span .* randn(1, D);
-                sporePop(s, :) = min(max(spore, lb), ub);
-            end
-            sporeFit = schwefel(sporePop);
-
-            [~, worst] = sort(fitness, 'descend');
-            replaceIdx = unique([i; worst(1:min(nSpores - 1, N))], 'stable');
-            replaceIdx = replaceIdx(1:min(nSpores, numel(replaceIdx)));
-
-            for r = 1:numel(replaceIdx)
-                ri = replaceIdx(r);
-                % Only replace if spore is not worse than the victim (protect progress)
-                if sporeFit(r) <= fitness(ri) || ri == i
-                    pop(ri, :) = sporePop(r, :);
-                    fitness(ri) = sporeFit(r);
-                end
-                state = clear_infection(state, ri, opts);
-            end
-        else
-            % DIVERGENCE: eliminate unsuitable ant; reinject diversity
-            [~, eliteIdx] = min(fitness);
-            elite = pop(eliteIdx, :);
-
-            if rand < restartProb
-                immigrant = lb + rand(1, D) .* span;          % full divergence
-            else
-                % Blend elite pull (convergence) with noise (divergence)
-                immigrant = exploit * elite ...
-                          + explore * (lb + rand(1, D) .* span) ...
-                          + immigrantNoise * span .* randn(1, D);
-            end
-            immigrant = min(max(immigrant, lb), ub);
-
-            pop(i, :) = immigrant;
-            fitness(i) = schwefel(immigrant);
-            state = clear_infection(state, i, opts);
+            pop(i, :) = newborn;
+            fitness(i) = opts.objective(newborn);
+            nEvals = nEvals + 1;
         end
+
+        state.infected(i) = false;
+        state.day(i) = 0;
     end
 end
 
-function state = clear_infection(state, i, opts)
-    state.infected(i) = false;
-    state.age(i) = 0;
-    state.bestFit(i) = inf;
-    state.bestPos(i, :) = 0;
-    state.lockDay(i) = randi([opts.lockMin, opts.lockMax]);
+function radius = adapt_radius(radius, nSuccess, nTrials, opts)
+%ADAPT_RADIUS  1/5 success rule: grow after a success, shrink after a failure.
+%   The radius is stationary when one local step in five improves the ant.
+    if nTrials == 0
+        return;
+    end
+    radius = radius * opts.sporeRadiusGrowth ^ (nSuccess - (nTrials - nSuccess) / 4);
+    radius = min(opts.sporeRadiusMax, max(opts.sporeRadiusMin, radius));
 end
 
-function idx = weighted_sample_without_replacement(candidates, weights, k)
-    idx = zeros(k, 1);
-    cand = candidates(:);
-    w = weights(:);
-
-    for t = 1:k
-        w = w / sum(w);
-        cdf = cumsum(w);
-        r = rand;
-        j = find(cdf >= r, 1, 'first');
-        if isempty(j)
-            j = numel(cand);
-        end
-        idx(t) = cand(j);
-        cand(j) = [];
-        w(j) = [];
-    end
+function x = reflect_into_bounds(x, lb, span)
+%REFLECT_INTO_BOUNDS  Mirror out-of-range values back into [lb, lb + span].
+    y = mod(x - lb, 2 * span);
+    beyond = y > span;
+    y(beyond) = 2 * span(beyond) - y(beyond);
+    x = lb + y;
 end
