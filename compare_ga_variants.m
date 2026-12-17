@@ -75,7 +75,7 @@ fprintf('\n');
 %% Convergence of every run
 colors = [0.85, 0.33, 0.10; 0.00, 0.45, 0.74];
 figure('Name', 'Plain GA vs Zombie-Ant GA', 'Color', 'w');
-handles = [];
+handles = gobjects(1, nVariants);   % MATLAB object handles (Octave: numeric)
 for v = 1:nVariants
     for r = 1:nRuns
         curve = runs{r, v};
@@ -83,7 +83,7 @@ for v = 1:nVariants
             'Color', colors(v, :), 'LineWidth', 0.8);
         hold on;
         if r == nRuns
-            handles = [handles, h]; %#ok<AGROW> one legend entry per variant
+            handles(v) = h;         % one legend entry per variant
         end
     end
 end

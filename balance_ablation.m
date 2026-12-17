@@ -188,7 +188,7 @@ legend([hOff, hOn, hStar, hTol], {'Controller OFF (label: explore weight)', ...
 subplot(1, 2, 2);
 shown = idxOff(round(linspace(1, numel(idxOff), min(4, numel(idxOff)))));
 shades = linspace(0.35, 1, numel(shown));
-handles = zeros(1, numel(shown) + 2);
+handles = gobjects(1, numel(shown) + 2);   % MATLAB object handles (Octave: numeric)
 labels = cell(1, numel(shown) + 2);
 for k = 1:numel(shown)
     handles(k) = plot(grid01, divCurve(:, shown(k)), 'Color', shades(k) * offColor, 'LineWidth', 1.2);
