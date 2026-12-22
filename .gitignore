@@ -1,0 +1,11 @@
+# LibreOffice / OpenOffice lock files
+.~lock.*#
+
+# Octave session dump
+octave-workspace
+
+# Generated experiment output (figures, tables, .mat dumps, previews)
+results/
+
+# Generated Word reports
+*.docx
